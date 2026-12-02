@@ -64,6 +64,7 @@ struct GridSettings
    ENUM_LINE_STYLE  TenthStyle;
    int              TenthWidth;
    int              TenthFontSize;
+   bool             ShowTenthLabels; // 显示1/10等分线的价格数字（默认关，避免过密）
    color            LabelColor;
    string           LabelFont;
   };
@@ -202,7 +203,9 @@ private:
          double price = PriceFromName(name, true);
          ObjectSetString(0, name, OBJPROP_TEXT,
                          DoubleToString(price, (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS)));
-         ObjectSetInteger(0, name, OBJPROP_COLOR, m_cfg.LabelColor);
+         //--- 十分位标签跟随该线颜色（默认绿），其余沿用统一标签色
+         ObjectSetInteger(0, name, OBJPROP_COLOR,
+                          (type == GRIDLINE_TENTH) ? m_cfg.TenthColor : m_cfg.LabelColor);
          ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
          ObjectSetInteger(0, name, OBJPROP_FONTSIZE, GetFontSize(type));
          ObjectSetString(0, name, OBJPROP_FONT, m_cfg.LabelFont);
@@ -237,6 +240,17 @@ private:
       return(removed);
      }
 
+   //--- 该类型是否需要价格标签
+   //    1/10 等分线默认不画价格数字：每档 8 条、条间距很小，数字会互相压住
+   bool               WantLabel(const ENUM_GRIDLINE_TYPE type) const
+     {
+      if(!m_cfg.ShowLabels)
+         return(false);
+      if(type == GRIDLINE_TENTH)
+         return(m_cfg.ShowTenthLabels);
+      return(true);
+     }
+
    //--- 加入需求列表（含标签）
    void               AddToRequired(double price,const ENUM_GRIDLINE_TYPE type,
                                     string &arr[],int &count,const int digits)
@@ -250,7 +264,7 @@ private:
       arr[count] = name;
       count++;
 
-      if(m_cfg.ShowLabels)
+      if(WantLabel(type))
         {
          string label_name = m_prefix + "LABEL_" + type_str + DoubleToString(price, digits);
          if(count >= ArraySize(arr))

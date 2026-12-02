@@ -15,7 +15,7 @@
 //|   注意：子指标须位于 MQL5\Indicators\ 下且已编译                   |
 //+------------------------------------------------------------------+
 #property copyright   "MyTradingSystem"
-#property version     "1.60"
+#property version     "1.65"
 #property description "模块化交易系统骨架：主指标聚合器"
 #property description "默认开启：网格线 + K线倒计时 + H1收盘价水平线(仅<30min周期)"
 #property description "默认关闭：价格折线 / 双均线 / MACD二线交叉 / 震荡触发 / MACD动量 / K线着色 / 形态识别"
@@ -281,10 +281,11 @@ input ENUM_LINE_STYLE InpGridEigStyle    = STYLE_DASH;        // 八分位线型
 input int             InpGridEigWidth    = 1;                 // 八分位线宽
 input int             InpGridEigFontSize = 10;                // 八分位标签字号
 input bool            InpGridShowTenth   = false;             // 显示1/10等分线(与4/8分位互斥)
-input color           InpGridTenthColor  = clrSilver;         // 1/10等分线颜色
+input color           InpGridTenthColor  = clrGreen;          // 1/10等分线颜色(绿)
 input ENUM_LINE_STYLE InpGridTenthStyle  = STYLE_DOT;         // 1/10等分线型
 input int             InpGridTenthWidth  = 1;                 // 1/10等分线宽
 input int             InpGridTenthFontSize = 8;               // 1/10等分标签字号
+input bool            InpGridTenthLabels   = false;           // 显示1/10等分的价格数字(默认关)
 input bool            InpGridShowLabels  = true;              // 显示价格标签
 input color           InpGridLabelColor  = clrWhite;          // 标签颜色
 input string          InpGridLabelFont   = "Consolas";        // 标签字体
@@ -674,7 +675,7 @@ int OnInit()
    PlotIndexSetInteger(1, PLOT_DRAW_BEGIN, minBars);
    PlotIndexSetInteger(2, PLOT_DRAW_BEGIN, minBars);
 
-   IndicatorSetString(INDICATOR_SHORTNAME, "MySystem v1.60");
+   IndicatorSetString(INDICATOR_SHORTNAME, "MySystem v1.65");
    IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
 
    //--- 装配模块：新增模块时在此加一段配置
@@ -766,6 +767,7 @@ int OnInit()
    gc.TenthStyle      = InpGridTenthStyle;
    gc.TenthWidth      = InpGridTenthWidth;
    gc.TenthFontSize   = InpGridTenthFontSize;
+   gc.ShowTenthLabels = InpGridTenthLabels;
    gc.ShowLabels      = g_gridOn[4];
    gc.LabelColor      = InpGridLabelColor;
    gc.LabelFont       = InpGridLabelFont;
@@ -877,7 +879,7 @@ int OnInit()
 
    //--- 初始化自检（排查显示问题时先看这行）
    PrintFormat("MySystem v%s init: symbol=%s tf=%s MA=%s(%d/%d %s)",
-               "1.60", _Symbol, EnumToString(_Period),
+               "1.65", _Symbol, EnumToString(_Period),
                InpMaEnabled ? "ON" : "OFF", InpMaFast, InpMaSlow,
                EnumToString(InpMaMethod));
 
@@ -1039,6 +1041,53 @@ void TryLoadPanelStateLate(void)
   }
 //+------------------------------------------------------------------+
 //+------------------------------------------------------------------+
+//| 切换某个网格组件（面板按钮 / 快捷键共用）                          |
+//| 含 1/10 等分线与 4/8 分位的双向互斥                                |
+//+------------------------------------------------------------------+
+void ToggleGridItem(const int it)
+  {
+   if(it < 0 || it >= GRID_ITEM_COUNT)
+      return;
+
+   g_gridOn[it] = !g_gridOn[it];
+   g_grid.SetShow(it, g_gridOn[it]);
+
+   if(g_gridOn[it])
+     {
+      if(it == 5)                          // 开启十分位 -> 关闭 4/8 分位
+        {
+         if(g_gridOn[1])
+           {
+            g_gridOn[1] = false;
+            g_grid.SetShow(1, false);
+           }
+         if(g_gridOn[3])
+           {
+            g_gridOn[3] = false;
+            g_grid.SetShow(3, false);
+           }
+        }
+      else if(it == 1 || it == 3)          // 开启 4/8 分位 -> 关闭十分位
+        {
+         if(g_gridOn[5])
+           {
+            g_gridOn[5] = false;
+            g_grid.SetShow(5, false);
+           }
+        }
+     }
+
+   SyncGridCfgFromPanel();
+   if(ModOn(MID_GRID))
+      g_grid.Update(_Symbol, _Period);     // 绕过节流，立即 diff sync
+
+   RefreshPanelButtons();
+   SavePanelState();
+   ChartRedraw(0);
+   PrintFormat("Panel: grid item %d -> %s", it, g_gridOn[it] ? "ON" : "OFF");
+  }
+//+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
 //| 应用面板切换：删/建对象 + 让缓冲类整段重画                          |
 //| 由 OnChartEvent 直接调用（点击即生效，不必等 tick），                |
 //| OnCalculate / OnTimer 调用作为兜底。                              |
@@ -1131,6 +1180,10 @@ int OnCalculate(const int rates_total,
    //--- 面板状态延迟恢复 + 切换应用（点击时已应用，这里兜底）
    TryLoadPanelStateLate();
    ApplyPanelChange();
+
+   //--- 面板首帧：定时器未回调时也要显示
+   if(!g_panel.Shown())
+      g_panel.Show();
 
    //--- 外观层按运行时开关调用；关闭时不再刷新（对象已在上面的 dirty 分支删除）
    if(ModOn(MID_CD))
@@ -1497,9 +1550,33 @@ int OnCalculate(const int rates_total,
 //+------------------------------------------------------------------+
 void OnChartEvent(const int id,const long &lparam,const double &dparam,const string &sparam)
   {
+   //--- 快捷键：Ctrl+1 切换 1/10 等分线，Ctrl+2 切换 4 分位
+   //    注：仅当图表窗口有焦点时有效；终端占用的组合键收不到
+   if(id == CHARTEVENT_KEYDOWN)
+     {
+      if(TerminalInfoInteger(TERMINAL_KEYSTATE_CONTROL) < 0)
+        {
+         if(lparam == '1')
+           {
+            ToggleGridItem(5);
+            return;
+           }
+         if(lparam == '2')
+           {
+            ToggleGridItem(1);
+            return;
+           }
+        }
+      return;
+     }
+
    if(id == CHARTEVENT_CHART_CHANGE)
      {
-      g_panel.Layout();          // 缩放/改窗口/切品种后把面板重新贴到右上角
+      //--- 缩放/改窗口/切品种：先按新尺寸布局；若还没显示过，直接显示
+      if(!g_panel.Shown())
+         g_panel.Show();
+      else
+         g_panel.Layout();
       return;
      }
 
@@ -1525,45 +1602,7 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
    //--- 网格子项按钮：只切换该组件，不动模块总开关
    if(mid >= GRID_ITEM_BASE)
      {
-      int it = mid - GRID_ITEM_BASE;
-      if(it >= GRID_ITEM_COUNT)
-         return;
-      g_gridOn[it] = !g_gridOn[it];
-      g_grid.SetShow(it, g_gridOn[it]);
-
-      //--- 1/10 等分线与 4/8 分位互斥（双向）
-      if(g_gridOn[it])
-        {
-         if(it == 5)                      // 开启十分位 -> 自动关闭 4/8 分位
-           {
-            if(g_gridOn[1])
-              {
-               g_gridOn[1] = false;
-               g_grid.SetShow(1, false);
-              }
-            if(g_gridOn[3])
-              {
-               g_gridOn[3] = false;
-               g_grid.SetShow(3, false);
-              }
-           }
-         else if(it == 1 || it == 3)      // 开启 4/8 分位 -> 自动关闭十分位
-           {
-            if(g_gridOn[5])
-              {
-               g_gridOn[5] = false;
-               g_grid.SetShow(5, false);
-              }
-           }
-        }
-
-      SyncGridCfgFromPanel();
-      if(ModOn(MID_GRID))
-         g_grid.Update(_Symbol, _Period);      // 绕过节流，立即 diff sync
-      RefreshPanelButtons();
-      SavePanelState();
-      ChartRedraw(0);
-      PrintFormat("Panel: grid item %d -> %s", it, g_gridOn[it] ? "ON" : "OFF");
+      ToggleGridItem(mid - GRID_ITEM_BASE);
       return;
      }
 
@@ -1591,7 +1630,10 @@ void OnTimer()
   {
    TryLoadPanelStateLate();            // 模板对象晚于 OnInit 恢复时的兜底
    ApplyPanelChange();                 // 兜底：事件未到达时也能补齐
-   g_panel.CheckResize();              // 兜底：图表尺寸变化后重排面板
+   if(!g_panel.Shown())
+      g_panel.Show();                  // 首帧：等图表尺寸稳定再显示，避免位置跳动
+   else
+      g_panel.CheckResize();           // 图表尺寸变化后重排
 
    bool changed = false;
    if(ModOn(MID_CD))

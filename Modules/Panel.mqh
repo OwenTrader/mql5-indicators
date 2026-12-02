@@ -42,6 +42,7 @@ private:
    string         m_labels[];    // 按钮文字
    bool           m_full[];      // true = 独占整行（竖向排列）
    bool           m_created;
+   bool           m_shown;       // 是否已完成首次布局并显示
    int            m_rows;
    //--- 布局缓存（Layout 用）
    int            m_btnW, m_btnH, m_gap, m_pad, m_cols;
@@ -69,7 +70,7 @@ private:
      }
 
 public:
-                     CPanelModule(void) : m_prefix("MSPN_"), m_bg(""), m_created(false), m_rows(0),
+                     CPanelModule(void) : m_prefix("MSPN_"), m_bg(""), m_created(false), m_shown(false), m_rows(0),
                                           m_btnW(78), m_btnH(22), m_gap(4), m_pad(6), m_cols(2),
                                           m_panelW(0), m_panelH(0),
                                           m_lastW(-1), m_lastH(-1) {}
@@ -120,6 +121,37 @@ public:
          if(id >= 0 && id < ArraySize(states))
             StyleButton(id, states[id]);
         }
+     }
+
+   bool               Shown(void) const { return(m_shown); }
+
+   //--- 首次显示：先按当前图表尺寸布局，再设为可见
+   //    MT5 在 OnInit 期间 CHART_WIDTH_IN_PIXELS 可能还是切换前的旧值，
+   //    直接显示会先出现在错误位置再跳一次；故等尺寸稳定后再显示。
+   void               Show(void)
+     {
+      if(m_shown)
+         return;
+      if(!m_created)
+        {
+         m_shown = true;
+         return;
+        }
+
+      Layout();
+
+      if(ObjectFind(0, m_bg) >= 0)
+         ObjectSetInteger(0, m_bg, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+
+      int n = ArraySize(m_ids);
+      for(int i = 0; i < n; i++)
+        {
+         string name = BtnName(m_ids[i]);
+         if(ObjectFind(0, name) >= 0)
+            ObjectSetInteger(0, name, OBJPROP_TIMEFRAMES, OBJ_ALL_PERIODS);
+        }
+
+      m_shown = true;
      }
 
    //--- 重新布局：按当前图表尺寸把面板贴到右上角
@@ -318,6 +350,7 @@ public:
       ObjectSetInteger(0, m_bg, OBJPROP_BACK,       false);
       ObjectSetInteger(0, m_bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, m_bg, OBJPROP_HIDDEN,     true);
+      ObjectSetInteger(0, m_bg, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);   // 首次布局前不显示
 
       //--- 按钮：右上角锚点 => 列索引越大越靠左
       for(int i = 0; i < n; i++)
@@ -341,6 +374,7 @@ public:
          ObjectSetInteger(0, name, OBJPROP_BACK,        false);
          ObjectSetInteger(0, name, OBJPROP_SELECTABLE,  false);
          ObjectSetInteger(0, name, OBJPROP_HIDDEN,      false);   // hidden 会吞点击事件
+         ObjectSetInteger(0, name, OBJPROP_TIMEFRAMES,  OBJ_NO_PERIODS);
          StyleButton(id, true);                 // 初始一律按「开」上色，随后由 Refresh 校正
         }
 
@@ -358,6 +392,7 @@ public:
          ObjectsDeleteAll(0, m_prefix);
         }
       m_created = false;
+      m_shown   = false;
       ArrayResize(m_ids, 0);
       ArrayResize(m_labels, 0);
       ArrayResize(m_full, 0);
