@@ -3,7 +3,7 @@
 //|  模块9：H1 收盘价水平线段                                          |
 //|                                                                  |
 //|  规则：                                                           |
-//|   · 只在图表周期 < 30 分钟（M1/M2/M5/M15 等）时启用；M30 及以上不画  |
+//|   · 只在图表周期 <= 1 小时（M1..H1）时启用；H2 及以上不画          |
 //|   · 每个小时段画一条水平线：                                       |
 //|       起点 x = 该小时首根低周期K线的开盘时间（= 对应 H1 的开盘时间）  |
 //|       终点 x = 起点 + SpanMinutes 分钟（默认 60 = 1 小时）           |
@@ -24,7 +24,7 @@
 //--- 模块配置体
 struct HourSegSettings
   {
-   bool             Enabled;        // 启用（且周期 < 30min 才生效）
+   bool             Enabled;        // 启用（且周期 <= H1 才生效）
    int              SpanMinutes;    // 线段长度（分钟），默认 60
    int              MaxLines;       // 最多保留条数（0 = 不限，慎用）
    bool             PerBar;         // true=每根K线各画一条；false=每小时一条
@@ -50,10 +50,10 @@ private:
    datetime           m_reqT0[];
    double             m_reqPrice[];
 
-   //--- 周期门槛：严格小于 30 分钟
+   //--- 周期门槛：图表周期 <= H1（M1..H1）；H2 及以上不画
    bool               Eligible(const ENUM_TIMEFRAMES tf) const
      {
-      return(PeriodSeconds(tf) < 1800);
+      return(PeriodSeconds(tf) <= 3600);
      }
 
    //--- 样式（OBJ_TREND 水平线段：两端同价、不向右延伸）

@@ -570,6 +570,9 @@ public:
 
    bool               Enabled(void) const { return(m_cfg.Enabled); }
 
+   //--- 实际生效的网格间隔点数（供模块6计算十分线间距阈值）
+   int                IntervalPoints(void) const { return(m_intervalPts); }
+
    //--- 初始化：品种自动检测 + 网格间隔确定
    bool               Create(const string symbol,const ENUM_TIMEFRAMES tf,const GridSettings &cfg)
      {

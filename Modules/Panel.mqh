@@ -9,13 +9,18 @@
 //|    · 面板状态不写入 .set 预设                                      |
 //|                                                                  |
 //|  UI：右上角一组 OBJ_BUTTON + 一块 OBJ_RECTANGLE_LABEL 背板          |
-//|    · 开 = 深绿底白字；关 = 深灰底浅灰字                             |
+//|    · 深色：开=深绿底白字 / 关=深灰底浅灰字                          |
+//|    · 浅色：开=浅绿底深字 / 关=浅灰底深字（由 PANEL_THEME_ID 切换）    |
 //|    · 点击由主指标 OnChartEvent(CHARTEVENT_OBJECT_CLICK) 处理       |
 //|                                                                  |
 //|  对象名：MSPN_<ChartID>_BG / MSPN_<ChartID>_B_<模块ID>             |
 //+------------------------------------------------------------------+
 #ifndef __PANEL_MQH__
 #define __PANEL_MQH__
+
+//--- 特殊按钮 ID：配色切换（不占模块位）
+#define PANEL_THEME_ID   200
+#define PANEL_ALL_ID     201
 
 //--- 面板配置体
 struct PanelSettings
@@ -27,6 +32,7 @@ struct PanelSettings
    int    BtnH;           // 按钮高
    int    Cols;           // 列数
    int    FontSize;       // 字号
+   bool   DarkTheme;      // 当前配色：true=深色，false=浅色
   };
 
 //+------------------------------------------------------------------+
@@ -43,6 +49,7 @@ private:
    bool           m_full[];      // true = 独占整行（竖向排列）
    bool           m_created;
    bool           m_shown;       // 是否已完成首次布局并显示
+   bool           m_dark;        // 当前配色：true=深色，false=浅色
    int            m_rows;
    //--- 布局缓存（Layout 用）
    int            m_btnW, m_btnH, m_gap, m_pad, m_cols;
@@ -62,15 +69,24 @@ private:
       string name = BtnName(id);
       if(ObjectFind(0, name) < 0)
          return;
-      //--- 开：深绿底 + 白字；关：深灰底 + 浅灰字
-      ObjectSetInteger(0, name, OBJPROP_BGCOLOR,     on ? (color)C'0,90,40'    : (color)C'55,55,55');
-      ObjectSetInteger(0, name, OBJPROP_COLOR,       on ? clrWhite            : (color)C'175,175,175');
-      ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR,on ? (color)C'0,150,70'   : (color)C'85,85,85');
-      ObjectSetInteger(0, name, OBJPROP_STATE,       false);   // 不用按下态，靠颜色表达
+      //--- 深色：深绿底白字 / 深灰底浅灰字；浅色：浅绿底深字 / 浅灰底深字
+      if(m_dark)
+        {
+         ObjectSetInteger(0, name, OBJPROP_BGCOLOR,     on ? (color)C'0,90,40'    : (color)C'55,55,55');
+         ObjectSetInteger(0, name, OBJPROP_COLOR,       on ? clrWhite            : (color)C'175,175,175');
+         ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR,on ? (color)C'0,150,70'   : (color)C'85,85,85');
+        }
+      else
+        {
+         ObjectSetInteger(0, name, OBJPROP_BGCOLOR,     on ? (color)C'215,240,220' : (color)C'245,245,245');
+         ObjectSetInteger(0, name, OBJPROP_COLOR,       on ? (color)C'0,70,30'    : (color)C'60,60,60');
+         ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR,on ? (color)C'60,150,90'  : (color)C'170,170,170');
+        }
+      ObjectSetInteger(0, name, OBJPROP_STATE, false);   // 不用按下态，靠颜色表达
      }
 
 public:
-                     CPanelModule(void) : m_prefix("MSPN_"), m_bg(""), m_created(false), m_shown(false), m_rows(0),
+                     CPanelModule(void) : m_prefix("MSPN_"), m_bg(""), m_created(false), m_shown(false), m_dark(true), m_rows(0),
                                           m_btnW(78), m_btnH(22), m_gap(4), m_pad(6), m_cols(2),
                                           m_panelW(0), m_panelH(0),
                                           m_lastW(-1), m_lastH(-1) {}
@@ -118,9 +134,50 @@ public:
       for(int i = 0; i < n; i++)
         {
          int id = m_ids[i];
+         if(id == PANEL_THEME_ID)
+           {
+            StyleButton(id, m_dark);   // 主题按钮用当前主题作为「按下/开」状态
+            continue;
+           }
          if(id >= 0 && id < ArraySize(states))
             StyleButton(id, states[id]);
         }
+     }
+
+   //--- 切换面板自身配色（背板 + 全部按钮）；主指标随后调用 Refresh 校正各模块按钮状态
+   void               ApplyTheme(const bool dark)
+     {
+      m_dark = dark;
+      if(!m_created)
+         return;
+      if(ObjectFind(0, m_bg) >= 0)
+        {
+         ObjectSetInteger(0, m_bg, OBJPROP_BGCOLOR,
+                          m_dark ? (color)C'28,28,28' : (color)C'245,245,245');
+         ObjectSetInteger(0, m_bg, OBJPROP_COLOR,
+                          m_dark ? (color)C'70,70,70' : (color)C'190,190,190');
+        }
+      int n = ArraySize(m_ids);
+      for(int i = 0; i < n; i++)
+        {
+         int id = m_ids[i];
+         StyleButton(id, id == PANEL_THEME_ID ? m_dark : true);
+        }
+     }
+
+   //--- 修改按钮文字（主题按钮显示当前模式）
+   void               SetButtonText(const int id,const string text)
+     {
+      string name = BtnName(id);
+      if(ObjectFind(0, name) >= 0)
+         ObjectSetString(0, name, OBJPROP_TEXT, text);
+      int n = ArraySize(m_ids);
+      for(int i = 0; i < n; i++)
+         if(m_ids[i] == id)
+           {
+            m_labels[i] = text;
+            break;
+           }
      }
 
    bool               Shown(void) const { return(m_shown); }
@@ -251,7 +308,8 @@ public:
    bool               Create(const PanelSettings &cfg,const int &ids[],const string &labels[],
                              const bool &full[])
      {
-      m_cfg = cfg;
+      m_cfg  = cfg;
+      m_dark = cfg.DarkTheme;
       if(!m_cfg.Enabled)
          return(true);
 
@@ -344,9 +402,9 @@ public:
       ObjectSetInteger(0, m_bg, OBJPROP_CORNER,     CORNER_LEFT_UPPER);
       ObjectSetInteger(0, m_bg, OBJPROP_XSIZE,      panelW);
       ObjectSetInteger(0, m_bg, OBJPROP_YSIZE,      panelH);
-      ObjectSetInteger(0, m_bg, OBJPROP_BGCOLOR,    (color)C'28,28,28');
+      ObjectSetInteger(0, m_bg, OBJPROP_BGCOLOR,    m_dark ? (color)C'28,28,28' : (color)C'245,245,245');
       ObjectSetInteger(0, m_bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
-      ObjectSetInteger(0, m_bg, OBJPROP_COLOR,      (color)C'70,70,70');
+      ObjectSetInteger(0, m_bg, OBJPROP_COLOR,      m_dark ? (color)C'70,70,70' : (color)C'190,190,190');
       ObjectSetInteger(0, m_bg, OBJPROP_BACK,       false);
       ObjectSetInteger(0, m_bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, m_bg, OBJPROP_HIDDEN,     true);

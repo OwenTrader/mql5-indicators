@@ -17,8 +17,8 @@
 #property copyright   "MyTradingSystem"
 #property version     "1.65"
 #property description "模块化交易系统骨架：主指标聚合器"
-#property description "默认开启：网格线 + K线倒计时 + H1收盘价水平线(仅<30min周期)"
-#property description "默认关闭：价格折线 / 双均线 / MACD二线交叉 / 震荡触发 / MACD动量 / K线着色 / 形态识别"
+#property description "默认开启：网格线 + 新版折线(仅M30+) + K线倒计时 + K线着色 + 4H收盘价水平线(仅<=1H周期)"
+#property description "默认关闭：旧版折线 / 双均线 / MACD二线交叉 / 震荡触发 / MACD动量 / 形态识别 / H1收盘价水平线"
 #property indicator_chart_window
 #property indicator_buffers 17
 #property indicator_plots   9
@@ -76,10 +76,12 @@
 #include "Modules\GridLines.mqh"
 #include "Modules\BigCandles.mqh"
 #include "Modules\TrendMA.mqh"    // 模块7：双均线趋势（默认关闭，13/30 EMA 画线 + 方向过滤）
-#include "Modules\PriceLines.mqh" // 模块2：价格折线（高/低/开，三条折线可独立开关）
+#include "Modules\PriceLines.mqh"    // 模块2：旧版价格折线（高/低/开，三条折线可独立开关）
+#include "Modules\PriceLinesV2.mqh"  // 模块2b：新版折线（4分位触及有效K线，仅M30+，互斥旧折线）
 #include "Modules\PatternSig.mqh" // 模块8：形态识别（涨-回调-涨 / 跌-反弹-跌）
-#include "Modules\HourSeg.mqh"    // 模块9：H1 收盘价水平线段（仅周期 < 30min 生效）
-#include "Modules\DailyLevels.mqh" // 模块11：前日/前周 OHLC 水平线段
+#include "Modules\HourSeg.mqh"    // 模块9：H1 收盘价水平线段（仅周期 <= H1 生效，默认关）
+#include "Modules\FourHourSeg.mqh" // 模块12：4H 收盘价水平线段（仅周期 <= H1 生效，默认开）
+#include "Modules\DailyLevels.mqh" // 模块11：前日/前周 OHLC 水平线段（默认关）
 #include "Modules\Panel.mqh"      // 模块10：图表快捷面板（一键开关各模块）
 
 //--- 信号组合模式
@@ -99,11 +101,13 @@ enum ENUM_MOD_ID
    MID_CD,           // 模块3 倒计时
    MID_MA,           // 模块7 双均线
    MID_PAT,          // 模块8 形态识别
-   MID_HS,           // 模块9 H1 收盘价水平线
+   MID_HS,           // 模块9 H1 收盘价水平线（默认关）
    MID_CANDLE,       // 模块6 K线着色
    MID_MACD,         // 模块4 MACD
    MID_OSC,          // 模块5 震荡
-   MID_DL,           // 模块11 前日/前周 OHLC 水平线
+   MID_DL,           // 模块11 前日/前周 OHLC 水平线（默认关）
+   MID_4H,           // 模块12 4H 收盘价水平线（默认开，追加在末尾以免旧面板状态位错位）
+   MID_PL2,          // 模块2b 新版折线（与 MID_PL 互斥，追加在末尾）
    MID_TOTAL
   };
 
@@ -112,6 +116,7 @@ enum ENUM_MOD_ID
 bool g_gridOn[GRID_ITEM_COUNT];     // 网格各组件运行时开关
 
 bool g_runOn[MID_TOTAL];      // 运行时开关（OnInit 置 true，面板点击切换）
+bool g_darkTheme   = true;    // 配色主题：true=深色，false=浅色（面板按钮切换，随状态保存）
 bool g_panelDirty  = false;   // 本轮需要按新状态清理/重建对象
 bool g_repaintAll  = false;   // 只需要绘图缓冲从 0 重画（不重算指标数据）
 bool g_stateLoaded = false;   // 面板状态是否已处理完（含「确认无状态对象」）
@@ -136,11 +141,11 @@ bool ModOn(const ENUM_MOD_ID id)
 
 string PanelInputKey(void)
   {
-   return(StringFormat("%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d",
+   return(StringFormat("%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d",
                        InpGridEnabled, InpPLEnabled, InpCdEnabled,
                        InpMaEnabled, InpPatEnabled, InpHSEnabled,
                        InpCandleEnabled, InpMacdEnabled, InpOscEnabled,
-                       InpDLEnabled,
+                       InpDLEnabled, Inp4HEnabled, InpPL2Enabled,
                        InpGridShowInt, InpGridShowQtr, InpGridShowMid,
                        InpGridShowEig, InpGridShowLabels, InpGridShowTenth));
   }
@@ -152,6 +157,7 @@ string PanelStateString(void)
       st += (g_runOn[i] ? "1" : "0");
    for(int i = 0; i < GRID_ITEM_COUNT; i++)
       st += (g_gridOn[i] ? "1" : "0");
+   st += (g_darkTheme ? "1" : "0");     // 末位：配色主题
    return(st);
   }
 
@@ -191,21 +197,22 @@ bool LoadPanelState(void)
    if(StringLen(key) == StringLen(cur) && key != cur)
       return(false);                   // input 被手动改过：以 input 为准
 
-   int total = MID_TOTAL + GRID_ITEM_COUNT;
+   int total = MID_TOTAL + GRID_ITEM_COUNT + 1;   // +1 = 配色主题位
    int n = StringLen(st);
-   if(n > total)
-      n = total;                       // 旧版本状态串更长：截断
-   if(n <= 0)
+   //--- 模块数/状态位变化后旧状态串的位含义不同：整体弃用，改由 input 初值重建
+   if(n != total)
       return(false);
 
-   //--- 逐位恢复；串长度不足（旧模板）时，剩余项保持 input 初值
+   //--- 逐位恢复（长度已校验）
    for(int i = 0; i < n; i++)
      {
       bool on = (StringSubstr(st, i, 1) == "1");
       if(i < MID_TOTAL)
          g_runOn[i] = on;
-      else
+      else if(i < MID_TOTAL + GRID_ITEM_COUNT)
          g_gridOn[i - MID_TOTAL] = on;
+      else
+         g_darkTheme = on;
      }
    return(true);
   }
@@ -222,10 +229,23 @@ void SyncGridCfgFromPanel(void)
   }
 
 //--- 刷新面板按钮颜色（模块位 + 网格子项位）
+//--- 「全部模块」是否已开：PL/PL2 互斥，只要新折线开着就视为该槽位已开
+bool AllModulesOn(void)
+  {
+   for(int i = 0; i < MID_TOTAL; i++)
+     {
+      if(i == MID_PL && g_runOn[MID_PL2])
+         continue;                 // 旧折线被互斥关闭不算缺失
+      if(!g_runOn[i])
+         return(false);
+     }
+   return(true);
+  }
+
 void RefreshPanelButtons(void)
   {
    static bool st[];
-   int total = GRID_ITEM_BASE + GRID_ITEM_COUNT;
+   int total = PANEL_ALL_ID + 1;
    if(ArraySize(st) != total)
       ArrayResize(st, total);
    ArrayInitialize(st, false);
@@ -233,6 +253,8 @@ void RefreshPanelButtons(void)
       st[i] = g_runOn[i];
    for(int i = 0; i < GRID_ITEM_COUNT; i++)
       st[GRID_ITEM_BASE + i] = g_gridOn[i];
+   st[PANEL_ALL_ID] = AllModulesOn();
+   g_panel.SetButtonText(PANEL_ALL_ID, AllModulesOn() ? "全关" : "全开");
    g_panel.Refresh(st);
   }
 
@@ -281,7 +303,7 @@ input ENUM_LINE_STYLE InpGridEigStyle    = STYLE_DASH;        // 八分位线型
 input int             InpGridEigWidth    = 1;                 // 八分位线宽
 input int             InpGridEigFontSize = 10;                // 八分位标签字号
 input bool            InpGridShowTenth   = false;             // 显示1/10等分线(与4/8分位互斥)
-input color           InpGridTenthColor  = clrGreen;          // 1/10等分线颜色(绿)
+input color           InpGridTenthColor  = clrGray;           // 1/10等分线颜色(暗色默认灰)
 input ENUM_LINE_STYLE InpGridTenthStyle  = STYLE_DOT;         // 1/10等分线型
 input int             InpGridTenthWidth  = 1;                 // 1/10等分线宽
 input int             InpGridTenthFontSize = 8;               // 1/10等分标签字号
@@ -305,24 +327,38 @@ input color           InpPLOpenColor = clrGold;      // 开盘价线颜色
 input ENUM_LINE_STYLE InpPLOpenStyle = STYLE_DOT;    // 开盘价线型
 input int             InpPLOpenWidth = 1;            // 开盘价线宽
 
+input group "══════ 模块2b：新版折线(4分位触及，仅M30+，与旧折线互斥) ══════"
+input bool   InpPL2Enabled = true;        // 启用新版折线(仅M30+，与旧折线只能开一个)
+input double InpPL2TouchEps = 0.1;        // 触及容差(点)
+
 input group "══════ 模块3：倒计时 ══════"
 input bool   InpCdEnabled   = true;        // 启用倒计时显示
-input int    InpCdFontSize  = 14;          // 字体大小
-input color  InpCdColor     = clrYellow;   // 字体颜色
+input int    InpCdFontSize  = 24;          // 字体大小(默认24px)
+input color  InpCdColor     = clrOrange;   // 字体颜色(模块内固定橘色, 仅保留参数兼容)
 input string InpCdFontName  = "Consolas";  // 字体名称(建议等宽)
-input int    InpCdXOffset   = 10;          // X轴偏移量(像素)
-input int    InpCdYOffset   = 15;          // Y轴偏移量(像素，越大越往下)
+input int    InpCdXOffset   = 10;          // 距图表右边缘像素
+input int    InpCdYOffset   = 15;          // 距图表下边缘像素(越大越靠上)
 input bool   InpCdShowPrice = true;        // 显示实时价格
 input string InpCdSeparator = "  |  ";     // 倒计时与价格的分隔符
+input string InpCdNote      = "";          // 第五行自定义备注(右对齐，空串不显示文字)
 
-input group "══════ 模块9：H1收盘价水平线(仅周期<30min生效) ══════"
-input bool            InpHSEnabled  = true;        // 启用H1收盘价水平线
+input group "══════ 模块9：H1收盘价水平线(仅周期<=1H，默认关闭) ══════"
+input bool            InpHSEnabled  = false;       // 启用H1收盘价水平线
 input int             InpHSSpanMin  = 60;          // 线段长度(分钟，60=1小时)
 input bool            InpHSPerBar   = false;       // 每根K线各画一条(false=每小时一条)
 input int             InpHSMaxLines = 200;         // 最多保留条数(0=不限，慎用)
 input color           InpHSColor    = clrSilver;   // 线段颜色
 input ENUM_LINE_STYLE InpHSStyle    = STYLE_SOLID; // 线型
 input int             InpHSWidth    = 1;           // 线宽(1-5)
+
+input group "══════ 模块12：4H收盘价水平线(仅周期<=1H，默认开启) ══════"
+input bool            Inp4HEnabled  = true;        // 启用4H收盘价水平线
+input int             Inp4HSpanMin  = 240;         // 线段长度(分钟，240=4小时)
+input bool            Inp4HPerBar   = false;       // 每根K线各画一条(false=每4H一条)
+input int             Inp4HMaxLines = 200;         // 最多保留条数(0=不限，慎用)
+input color           Inp4HColor    = clrSilver;   // 线段颜色
+input ENUM_LINE_STYLE Inp4HStyle    = STYLE_SOLID; // 线型
+input int             Inp4HWidth    = 1;           // 线宽(1-5)
 
 input group "══════ 系统设置 ══════"
 input ENUM_SIGNAL_MODE InpMode       = MODE_MACD;   // 信号组合模式(需先启用对应模块；默认MACD)
@@ -352,18 +388,20 @@ input int    InpOscSlowing   = 3;     // 平滑
 input double InpOscBuyLevel  = 25.0;  // 超卖阈值
 input double InpOscSellLevel = 75.0;  // 超买阈值
 
-input group "══════ 模块6：K线着色(默认关闭) ══════"
-input bool   InpCandleEnabled  = false;              // 启用K线着色
-input bool   InpCdlHideNormal  = true;               // 不绘制普通K线(仅高亮特殊K线)
+input group "══════ 模块6：K线着色(十分线间距规则默认开) ══════"
+input bool   InpCandleEnabled  = true;               // 启用K线着色
+input bool   InpCdlHideNormal  = false;              // 不绘制普通K线(默认关：未命中规则的K线也绘制为灰色)
 input color  InpCdlBullBody    = clrLime;            // 大实体阳线颜色
 input color  InpCdlBearBody    = clrRed;             // 大实体阴线颜色
 input color  InpCdlShadowBull  = clrDeepSkyBlue;     // 大下影线K线颜色(偏多)
 input color  InpCdlShadowBear  = clrMagenta;         // 大上影线K线颜色(偏空)
-input color  InpCdlNormalBull  = clrDarkGreen;       // 普通阳线颜色
-input color  InpCdlNormalBear  = clrMaroon;          // 普通阴线颜色
-input bool   InpCdlUseATR      = true;               // 使用ATR自适应实体阈值(默认开)
-input double InpCdlATRMult     = 1.5;                // ATR倍数
-input int    InpCdlATRPeriod   = 14;                 // ATR周期
+input color  InpCdlNormalBull  = clrGray;            // 未命中规则阳线颜色(默认灰)
+input color  InpCdlNormalBear  = clrGray;            // 未命中规则阴线颜色(默认灰)
+input ENUM_CDL_BODY_MODE InpCdlBodyMode = CDL_BODY_GRID_TENTH; // 大实体判定模式(默认十分线间隔)
+input double InpCdlATRMult     = 1.5;                // ATR倍数(仅ATR模式)
+input int    InpCdlATRPeriod   = 14;                 // ATR周期(仅ATR模式)
+input color  InpCdlGridBull    = clrLime;            // 十分线规则阳线颜色(绿涨)
+input color  InpCdlGridBear    = clrRed;             // 十分线规则阴线颜色(红跌)
 input int    InpCdlM1Body      = 36;                 // M1最小实体点数
 input int    InpCdlM5Body      = 60;                 // M5最小实体点数
 input int    InpCdlM15Body     = 80;                 // M15最小实体点数
@@ -411,8 +449,8 @@ input color  InpPatBearColor = clrRed;          // 主体段阴线颜色(默认�
 input color  InpPatMidColor  = clrGray;         // 回调段/小实体颜色(默认灰)
 input color  InpPatOverlapColor = clrYellow;    // 形态重叠部分颜色(默认黄)
 
-input group "══════ 模块11：前日/前周 OHLC 水平线 ══════"
-input bool            InpDLEnabled     = true;             // 启用前日/前周OHLC水平线
+input group "══════ 模块11：前日/前周 OHLC 水平线(默认关闭) ══════"
+input bool            InpDLEnabled     = false;            // 启用前日/前周OHLC水平线
 input bool            InpDLShowDaily   = true;             // 日线：画前一日OHLC(覆盖今天)
 input bool            InpDLShowWeekly  = true;             // 周线：画前一周OHLC(覆盖本周)
 input color           InpDLDailyColor  = clrLime;          // 日线颜色(亮绿)
@@ -431,14 +469,16 @@ input int  InpPanelBtnH     = 22;     // 按钮高(像素)
 input int  InpPanelCols     = 2;      // 列数
 input int  InpPanelFontSize = 9;      // 按钮字号
 input bool InpPanelGrid     = true;   // 面板显示：网格线
-input bool InpPanelPL       = true;   // 面板显示：价格折线
+input bool InpPanelPL       = true;   // 面板显示：旧版价格折线
+input bool InpPanelPL2      = true;   // 面板显示：新版折线
 input bool InpPanelCD       = true;   // 面板显示：倒计时
 input bool InpPanelMA       = true;   // 面板显示：双均线
 input bool InpPanelPAT      = true;   // 面板显示：形态识别
 input bool InpPanelHS       = true;   // 面板显示：H1水平线
 input bool InpPanelDL       = true;   // 面板显示：日周OHLC线
+input bool InpPanel4H       = true;   // 面板显示：4H水平线
+input bool InpPanelTheme    = true;   // 面板显示：配色切换(深/浅)
 input bool InpPanelGridItems = true;  // 面板显示：网格各组件的开关按钮
-input bool InpPanelCandle   = false;  // 面板显示：K线着色
 input bool InpPanelSignal   = false;  // 面板显示：MACD / 震荡
 
 //--- 模块实例（全局单例）
@@ -449,10 +489,12 @@ CCountdownModule g_cd;
 CGridModule      g_grid;
 CBigCandleModule g_candle;
 CTrendModule     g_ma;      // 模块7：双均线（默认启用 13/30 EMA）
-CPriceLineModule g_pl;      // 模块2：价格折线（高/低/开）
+CPriceLineModule g_pl;      // 模块2：旧版价格折线（高/低/开）
+CPriceLineV2Module g_pl2;   // 模块2b：新版折线（4分位触及，互斥旧折线）
 CPatternModule   g_pat;     // 模块8：形态识别（涨-回调-涨 / 跌-反弹-跌）
-CHourSegModule   g_hs;      // 模块9：H1 收盘价水平线段（仅 <30min 周期）
-CDailyLevelsModule g_dl;    // 模块11：前日/前周 OHLC 水平线段
+CHourSegModule   g_hs;      // 模块9：H1 收盘价水平线段（仅 <=H1 周期，默认关）
+CFourHourSegModule g_4h;    // 模块12：4H 收盘价水平线段（仅 <=H1 周期，默认开）
+CDailyLevelsModule g_dl;    // 模块11：前日/前周 OHLC 水平线段（默认关）
 CPanelModule     g_panel;   // 模块10：图表快捷面板
 
 //--- 模块配置副本：面板「运行时打开」原本 input 关闭的模块时按需创建
@@ -460,7 +502,9 @@ CPanelModule     g_panel;   // 模块10：图表快捷面板
 //    实际开关由 g_runOn[] 决定，故面板可以打开 input 关闭的模块
 CountdownSettings g_ccCfg;
 GridSettings      g_gcCfg;
+GridSettings      g_gridBaseCfg;   // 网格原始 input 配色（深色主题恢复用）
 HourSegSettings   g_hsCfg;
+FourHourSegSettings g_4hCfg;
 DailyLevelsSettings g_dlCfg;
 MacdSettings      g_macdCfg;
 RsiSettings       g_rsiCfg;
@@ -469,16 +513,45 @@ CandleSettings    g_candleCfg;
 TrendSettings     g_maCfg;
 PatternSettings   g_patCfg;
 PriceLineSettings g_plCfg;
+PriceLineV2Settings g_pl2Cfg;
 
 bool g_modReady[MID_TOTAL];   // 各模块句柄/配置是否已创建
 bool g_rsiReady = false;      // RSI 句柄是否已创建（MACD 的子依赖）
+
+//--- 主题配色：深色恢复 input 原色；浅色改用深色系，保证白底可读
+color ThemeCountdownColor(const bool dark)
+  {
+   return(dark ? clrOrange : (color)C'139,69,19');   // 深橘 / 棕
+  }
+
+void ApplyThemeToGridCfg(const bool dark)
+  {
+   if(dark)
+     {
+      //--- 恢复用户 input 配色（保留面板当前各线Show开关）
+      g_gcCfg.IntegerColor = g_gridBaseCfg.IntegerColor;
+      g_gcCfg.QuarterColor = g_gridBaseCfg.QuarterColor;
+      g_gcCfg.MidColor     = g_gridBaseCfg.MidColor;
+      g_gcCfg.EighthColor  = g_gridBaseCfg.EighthColor;
+      g_gcCfg.TenthColor   = g_gridBaseCfg.TenthColor;
+      g_gcCfg.LabelColor   = g_gridBaseCfg.LabelColor;
+      return;
+     }
+   //--- 浅色主题：白底下改用深色系
+   g_gcCfg.IntegerColor = (color)C'139,69,19';    // 棕
+   g_gcCfg.QuarterColor = (color)C'178,34,34';    // 深红
+   g_gcCfg.MidColor     = (color)C'128,0,128';    // 紫
+   g_gcCfg.EighthColor  = (color)C'0,128,128';    // 青
+   g_gcCfg.TenthColor   = clrBlack;               // 浅色主题下 1/10 线为黑色
+   g_gcCfg.LabelColor   = (color)C'40,40,40';     // 深灰
+  }
 
 //--- 指标缓冲区
 double CandleOpen[];      // 模块6：K线着色 O/H/L/C
 double CandleHigh[];
 double CandleLow[];
 double CandleClose[];
-double CandleColor[];     // 模块6：颜色索引(0-5)
+double CandleColor[];     // 模块6：颜色索引(0-7，6/7=十分线间距绿涨红跌)
 double BufBuy[];          // 信号箭头
 double BufSell[];
 
@@ -529,7 +602,7 @@ int WarmupBars(void)
       bars = MathMax(bars, InpOscK + InpOscD + InpOscSlowing + 5);
    if(ModOn(MID_MA))
       bars = MathMax(bars, InpMaSlow + 5);
-   if(ModOn(MID_CANDLE) && InpCdlUseATR)
+   if(ModOn(MID_CANDLE) && InpCdlBodyMode == CDL_BODY_ATR)
       bars = MathMax(bars, InpCdlATRPeriod + 2);
    return(bars);
   }
@@ -551,6 +624,14 @@ int OnInit()
    g_runOn[MID_MACD]   = InpMacdEnabled;
    g_runOn[MID_OSC]    = InpOscEnabled;
    g_runOn[MID_DL]     = InpDLEnabled;
+   g_runOn[MID_4H]     = Inp4HEnabled;
+   g_runOn[MID_PL2]    = InpPL2Enabled;
+   //--- 两个折线模块互斥：同时开启时新版胜出
+   if(g_runOn[MID_PL] && g_runOn[MID_PL2])
+     {
+      g_runOn[MID_PL] = false;
+      Print("Panel: PL and PL2 are mutually exclusive -> PL2 kept, PL disabled");
+     }
    g_gridOn[0] = InpGridShowInt;
    g_gridOn[1] = InpGridShowQtr;
    g_gridOn[2] = InpGridShowMid;
@@ -606,14 +687,16 @@ int OnInit()
    SetIndexBuffer(15, MaFastBuf, INDICATOR_DATA);
    SetIndexBuffer(16, MaSlowBuf, INDICATOR_DATA);
 
-   //--- K线着色 plot 属性：6 个颜色槽由模块参数驱动
-   PlotIndexSetInteger(0, PLOT_COLOR_INDEXES, 6);
+   //--- K线着色 plot 属性：8 个颜色槽（6/7 = 十分线间距规则：绿涨/红跌）
+   PlotIndexSetInteger(0, PLOT_COLOR_INDEXES, 8);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 0, InpCdlBullBody);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 1, InpCdlBearBody);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 2, InpCdlShadowBull);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 3, InpCdlShadowBear);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 4, InpCdlNormalBull);
    PlotIndexSetInteger(0, PLOT_LINE_COLOR, 5, InpCdlNormalBear);
+   PlotIndexSetInteger(0, PLOT_LINE_COLOR, 6, InpCdlGridBull);
+   PlotIndexSetInteger(0, PLOT_LINE_COLOR, 7, InpCdlGridBear);
    PlotIndexSetDouble(0, PLOT_EMPTY_VALUE, EMPTY_VALUE);
 
    PlotIndexSetInteger(1, PLOT_ARROW, 233);              // 上箭头
@@ -730,6 +813,8 @@ int OnInit()
    cc.YOffset   = InpCdYOffset;
    cc.ShowPrice = InpCdShowPrice;
    cc.Separator = InpCdSeparator;
+   cc.NoteText  = InpCdNote;
+   cc.TextColor = ThemeCountdownColor(g_darkTheme);
    g_ccCfg = cc;                       // 面板重新开启时重建标签
    if(InpCdEnabled && !g_cd.Create(cc))
       return(INIT_FAILED);
@@ -771,8 +856,10 @@ int OnInit()
    gc.ShowLabels      = g_gridOn[4];
    gc.LabelColor      = InpGridLabelColor;
    gc.LabelFont       = InpGridLabelFont;
+   g_gridBaseCfg = gc;                 // 保存 input 原色，深色主题恢复用
    g_gcCfg = gc;                       // 面板重新开启时重建网格
-   if(InpGridEnabled && !g_grid.Create(_Symbol, _Period, gc))
+   ApplyThemeToGridCfg(g_darkTheme);   // 浅色主题改为深色系配色
+   if(InpGridEnabled && !g_grid.Create(_Symbol, _Period, g_gcCfg))
       return(INIT_FAILED);
 
    CandleSettings bc;
@@ -784,9 +871,11 @@ int OnInit()
    bc.ShadowBearColor      = InpCdlShadowBear;
    bc.NormalBullColor      = InpCdlNormalBull;
    bc.NormalBearColor      = InpCdlNormalBear;
-   bc.UseATRForBody        = InpCdlUseATR;
+   bc.BodyMode             = InpCdlBodyMode;
    bc.BodyATRMultiplier    = InpCdlATRMult;
    bc.ATRPeriod            = InpCdlATRPeriod;
+   bc.GridTenthIntervalPts = (g_grid.IntervalPoints() > 0)
+                             ? (int)MathFloor(g_grid.IntervalPoints() / 10.0) : 0;
    bc.M1MinBody            = InpCdlM1Body;
    bc.M5MinBody            = InpCdlM5Body;
    bc.M15MinBody           = InpCdlM15Body;
@@ -841,6 +930,14 @@ int OnInit()
       g_modReady[MID_PL] = true;
      }
 
+   //--- 模块2b：新版折线（4分位触及有效K线；与旧折线互斥）
+   PriceLineV2Settings pl2;
+   pl2.Enabled        = true;            // 副本恒为启用：实际开关由 g_runOn 控制
+   pl2.TouchEpsPoints = InpPL2TouchEps;
+   g_pl2Cfg = pl2;
+   if(!g_pl2.Create(pl2))
+      return(INIT_FAILED);
+
    //--- 模块8：形态识别（涨-回调-涨 / 跌-反弹-跌）
    PatternSettings ptc;
    ptc.Enabled       = true;           // 副本恒为启用：实际开关由 g_runOn 控制
@@ -857,7 +954,7 @@ int OnInit()
       g_modReady[MID_PAT] = true;
      }
 
-   //--- 模块9：H1 收盘价水平线段（仅 <30min 周期生效；周期不符时内部自动清空）
+   //--- 模块9：H1 收盘价水平线段（仅 <=H1 周期生效；周期不符时内部自动清空）
    HourSegSettings hsc;
    hsc.Enabled     = true;             // 副本恒为启用：实际开关由 g_runOn 控制
    hsc.SpanMinutes = InpHSSpanMin;
@@ -868,6 +965,19 @@ int OnInit()
    hsc.LineWidth   = InpHSWidth;
    g_hsCfg = hsc;                      // 面板重新开启时重建线段
    if(InpHSEnabled && !g_hs.Create(_Symbol, _Period, hsc))
+      return(INIT_FAILED);
+
+   //--- 模块12：4H 收盘价水平线段（仅 <=H1 周期生效；周期不符时内部自动清空）
+   FourHourSegSettings f4c;
+   f4c.Enabled     = true;             // 副本恒为启用：实际开关由 g_runOn 控制
+   f4c.SpanMinutes = Inp4HSpanMin;
+   f4c.MaxLines    = Inp4HMaxLines;
+   f4c.PerBar      = Inp4HPerBar;
+   f4c.LineColor   = Inp4HColor;
+   f4c.LineStyle   = Inp4HStyle;
+   f4c.LineWidth   = Inp4HWidth;
+   g_4hCfg = f4c;                      // 面板重新开启时重建线段
+   if(Inp4HEnabled && !g_4h.Create(_Symbol, _Period, f4c))
       return(INIT_FAILED);
 
    //--- 秒级定时器：为倒计时提供稳定的秒级刷新（网格模块内部自行节流）
@@ -907,20 +1017,26 @@ int OnInit()
    pn.BtnH     = InpPanelBtnH;
    pn.Cols     = InpPanelCols;
    pn.FontSize = InpPanelFontSize;
+   pn.DarkTheme = g_darkTheme;
 
    int    pIds[];
    string pNames[];
    bool   pFull[];
    //--- 按钮只看「是否上榜」参数，与模块 input 开关无关：
    //    input 关闭的模块也能从面板打开（点击时按需创建句柄）
+   PanelAdd(pIds, pNames, pFull, PANEL_ALL_ID, AllModulesOn() ? "全关" : "全开", true);
    if(InpPanelGrid)   PanelAdd(pIds, pNames, pFull, MID_GRID,   "网格");
-   if(InpPanelPL)     PanelAdd(pIds, pNames, pFull, MID_PL,     "折线");
+   if(InpPanelPL)     PanelAdd(pIds, pNames, pFull, MID_PL,     "旧折线");
+   if(InpPanelPL2)    PanelAdd(pIds, pNames, pFull, MID_PL2,    "新折线");
    if(InpPanelCD)     PanelAdd(pIds, pNames, pFull, MID_CD,     "倒计时");
    if(InpPanelMA)     PanelAdd(pIds, pNames, pFull, MID_MA,     "均线");
    if(InpPanelPAT)    PanelAdd(pIds, pNames, pFull, MID_PAT,    "形态");
    if(InpPanelHS)     PanelAdd(pIds, pNames, pFull, MID_HS,     "H1线");
    if(InpPanelDL)     PanelAdd(pIds, pNames, pFull, MID_DL,     "日周");
-   if(InpPanelCandle) PanelAdd(pIds, pNames, pFull, MID_CANDLE, "着色");
+   if(InpPanel4H)     PanelAdd(pIds, pNames, pFull, MID_4H,     "4H线");
+   PanelAdd(pIds, pNames, pFull, MID_CANDLE, "着色");   // 始终显示，避免旧模板/参数导致按钮缺失
+   if(InpPanelTheme)  PanelAdd(pIds, pNames, pFull, PANEL_THEME_ID,
+                               g_darkTheme ? "深色" : "浅色");
    if(InpPanelSignal)
      {
       PanelAdd(pIds, pNames, pFull, MID_MACD, "MACD");
@@ -963,8 +1079,10 @@ void OnDeinit(const int reason)
    g_candle.Release();
    g_ma.Release();          // 模块7：未启用时句柄为 INVALID_HANDLE，释放无害
    g_pl.Release();          // 模块2：无内部资源，占位调用
+   g_pl2.Release();         // 模块2b：清空折线缓存
    g_pat.Release();         // 模块8：无内部资源，占位调用
    g_hs.Release();          // 模块9：删除 H1 收盘价水平线对象
+   g_4h.Release();          // 模块12：删除 4H 收盘价水平线对象
    g_dl.Release();          // 模块11：删除前日/前周 OHLC 线段
    g_panel.Release();       // 模块10：删除快捷面板对象
 
@@ -1031,6 +1149,7 @@ void TryLoadPanelStateLate(void)
      }
 
    PrintFormat("Panel: state restored (late) -> %s", PanelStateString());
+   ApplyTheme();                        // 恢复的配色位即时生效
    for(int i = 0; i < GRID_ITEM_COUNT; i++)
       g_grid.SetShow(i, g_gridOn[i]);
    SyncGridCfgFromPanel();
@@ -1102,7 +1221,7 @@ void ApplyPanelChange(void)
      {
       if(!ModOn((ENUM_MOD_ID)m))
          continue;
-      if(m == MID_GRID || m == MID_CD || m == MID_HS || m == MID_DL)
+      if(m == MID_GRID || m == MID_CD || m == MID_HS || m == MID_DL || m == MID_4H)
          continue;                                       // 对象类单独处理
       EnsureModule(m);
      }
@@ -1125,6 +1244,11 @@ void ApplyPanelChange(void)
       g_hs.Release();
    else
       g_hs.Create(_Symbol, _Period, g_hsCfg);
+
+   if(!ModOn(MID_4H))
+      g_4h.Release();
+   else
+      g_4h.Create(_Symbol, _Period, g_4hCfg);
 
    if(!ModOn(MID_DL))
       g_dl.Release();
@@ -1152,6 +1276,31 @@ void ApplyPanelChange(void)
    //    不置 g_needFull（那会让 MACD/ATR/形态等全部重算，慢在数据层而不是绘图）
    g_repaintAll = true;
    g_panelDirty = false;
+   ChartRedraw(0);
+  }
+//+------------------------------------------------------------------+
+//| 应用配色主题：网格线 + 倒计时 + 面板自身                           |
+//+------------------------------------------------------------------+
+void ApplyTheme(void)
+  {
+   //--- 倒计时：重建标签即可换色（Create 内部会按新 TextColor 重套）
+   g_ccCfg.TextColor = ThemeCountdownColor(g_darkTheme);
+   if(ModOn(MID_CD))
+      g_cd.Create(g_ccCfg);
+
+   //--- 网格线：只改配色，保留面板当前的各线 Show 开关；重建后立刻重套样式
+   ApplyThemeToGridCfg(g_darkTheme);
+   if(ModOn(MID_GRID))
+     {
+      g_grid.Create(_Symbol, _Period, g_gcCfg);
+      g_grid.Update(_Symbol, _Period);
+     }
+
+   //--- 面板自身 + 按钮文字（不改图表背景，只改面板/网格/倒计时等内部模块配色）
+   g_panel.ApplyTheme(g_darkTheme);
+   g_panel.SetButtonText(PANEL_THEME_ID, g_darkTheme ? "深色" : "浅色");
+   RefreshPanelButtons();
+   SavePanelState();
    ChartRedraw(0);
   }
 //+------------------------------------------------------------------+
@@ -1192,6 +1341,8 @@ int OnCalculate(const int rates_total,
       uiChanged = g_grid.Update(_Symbol, _Period) || uiChanged;    // 模块1：网格线（内部节流）
    if(ModOn(MID_HS))
       uiChanged = g_hs.Update(_Symbol, _Period) || uiChanged;      // 模块9：H1 水平线（按新bar节流）
+   if(ModOn(MID_4H))
+      uiChanged = g_4h.Update(_Symbol, _Period) || uiChanged;      // 模块12：4H 水平线（按新bar节流）
    if(ModOn(MID_DL))
       uiChanged = g_dl.Update(_Symbol, _Period) || uiChanged;      // 模块11：日/周 OHLC 线
 
@@ -1245,15 +1396,46 @@ int OnCalculate(const int rates_total,
       MaSlowBuf[i] = EMPTY_VALUE;
      }
 
-   //--- 模块2：价格折线（高/低/开）—— 仅依赖价格序列，无条件刷新
+   //--- 模块2 / 2b：两个折线模块互斥；新折线仅 M30 及以上周期绘制
    if(ModOn(MID_PL))
       g_pl.Fill(start, rates_total, open, high, low, PLHigh, PLLow, PLOpen);
    else
-      for(int i = start; i < rates_total; i++)   // 面板关闭：只清增量区，避免每tick全量写
+     {
+      bool pl2Draw = ModOn(MID_PL2) && g_pl2.Eligible(_Period);
+      if(pl2Draw)
         {
-         PLHigh[i] = EMPTY_VALUE;
-         PLLow[i]  = EMPTY_VALUE;
-         PLOpen[i] = EMPTY_VALUE;
+         double point    = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+         double gridSize = g_grid.IntervalPoints() * point;   // 网格间隔（价格单位）
+         g_pl2.Fill(start, rates_total, high, low, PLHigh, PLLow, PLOpen, gridSize, point);
+        }
+      else
+         for(int i = start; i < rates_total; i++)   // 关闭或周期不符：清增量区
+           {
+            PLHigh[i] = EMPTY_VALUE;
+            PLLow[i]  = EMPTY_VALUE;
+            PLOpen[i] = EMPTY_VALUE;
+           }
+     }
+
+   //--- 5-1 K线着色（模块6）：必须在 dataOk 守卫之前完成。
+   //    它只依赖价格序列 + 网格阈值；若排在守卫之后，只要 MACD/MA/Stoch 任一
+   //    数据未就绪就整轮跳过，已清空的增量区会留下缺口 -> 灰色K线"有概率"消失。
+   if(ModOn(MID_CANDLE) && g_candle.Enabled() && cdlOk)
+      for(int i = start; i < rates_total; i++)
+        {
+         //--- 分类（内部顺带处理预警，故须在「是否绘制」判定之前调用）
+         int cidx = g_candle.ColorIndex(_Symbol, _Period, i, rates_total, prev_calculated,
+                                        open, high, low, close);
+
+         //--- HideNormal=false 时所有K线都写（未命中规则为灰）；true 时普通线透出
+         if(g_candle.ShouldDraw(cidx))
+           {
+            CandleOpen[i]  = open[i];
+            CandleHigh[i]  = high[i];
+            CandleLow[i]   = low[i];
+            CandleClose[i] = close[i];
+            CandleColor[i] = cidx;
+           }
         }
 
    //--- 数据不全：保留 g_needFull，本轮不写分类/信号，下轮从 0 全量补算
@@ -1264,27 +1446,6 @@ int OnCalculate(const int rates_total,
          ChartRedraw(0);
       return(rates_total);
      }
-
-   //--- 5-1 K线着色（模块6，默认关闭；开启时覆盖 [start, rates_total)）
-   //    独立于 MACD/Stoch 就绪状态：只要 ATR 就绪即写满，避免新bar出现垃圾值
-   if(ModOn(MID_CANDLE) && g_candle.Enabled())
-      for(int i = start; i < rates_total; i++)
-        {
-         //--- 分类（内部顺带处理预警，故须在「是否绘制」判定之前调用）
-         int cidx = g_candle.ColorIndex(_Symbol, _Period, i, rates_total, prev_calculated,
-                                        open, high, low, close);
-
-         //--- 「不绘制普通K线」时，普通阳/阴线保持 EMPTY_VALUE -> 图表原生K线透出，
-         //    仅大实体/大影线等特殊K线写入 OHLC 覆盖显示
-         if(g_candle.ShouldDraw(cidx))
-           {
-            CandleOpen[i]  = open[i];
-            CandleHigh[i]  = high[i];
-            CandleLow[i]   = low[i];
-            CandleClose[i] = close[i];
-            CandleColor[i] = cidx;
-           }
-        }
 
    //--- 模块7：双均线绘制（plot 7/8；关闭时 plot 已为 DRAW_NONE）
    //    数据由 Prepare() 批量预取，这里只做查表搬运，无 API 调用
@@ -1599,6 +1760,35 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
 
    s_last = now;
 
+   //--- 配色按钮：与模块/网格子项无关，直接切主题并即时重涂
+   if(mid == PANEL_THEME_ID)
+     {
+      g_darkTheme = !g_darkTheme;
+      g_stateLoaded = true;
+      ApplyTheme();
+      PrintFormat("Panel: theme -> %s", g_darkTheme ? "DARK" : "LIGHT");
+      return;
+     }
+
+   //--- 一键全开/全关：当前全开则全关，否则全开
+   if(mid == PANEL_ALL_ID)
+     {
+      bool target = !AllModulesOn();
+      for(int i = 0; i < MID_TOTAL; i++)
+         g_runOn[i] = target;
+      if(target && g_runOn[MID_PL] && g_runOn[MID_PL2])
+         g_runOn[MID_PL] = false;     // 两个折线互斥：全开时保留新折线
+
+      g_panelDirty  = true;
+      g_stateLoaded = true;
+      RefreshPanelButtons();
+      SavePanelState();
+      ChartRedraw(0);
+      PrintFormat("Panel: ALL -> %s", target ? "ON" : "OFF");
+      ApplyPanelChange();
+      return;
+     }
+
    //--- 网格子项按钮：只切换该组件，不动模块总开关
    if(mid >= GRID_ITEM_BASE)
      {
@@ -1608,6 +1798,24 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
 
    if(mid >= MID_TOTAL)
       return;
+
+   //--- 两个折线模块互斥：打开一个时自动关闭另一个
+   if(mid == MID_PL || mid == MID_PL2)
+     {
+      bool turnOn = !g_runOn[mid];
+      g_runOn[mid] = turnOn;
+      if(turnOn)
+         g_runOn[(mid == MID_PL) ? MID_PL2 : MID_PL] = false;
+      g_panelDirty  = true;
+      g_stateLoaded = true;
+      RefreshPanelButtons();
+      SavePanelState();
+      ChartRedraw(0);
+      PrintFormat("Panel: %s -> %s (PL/PL2 exclusive)",
+                  (mid == MID_PL) ? "PL" : "PL2", turnOn ? "ON" : "OFF");
+      ApplyPanelChange();
+      return;
+     }
 
    g_runOn[mid]  = !g_runOn[mid];
    g_panelDirty  = true;
@@ -1642,6 +1850,8 @@ void OnTimer()
       changed = g_grid.Update(_Symbol, _Period) || changed;   // 模块1：内部节流到更新间隔
    if(ModOn(MID_HS))
       changed = g_hs.Update(_Symbol, _Period) || changed;     // 模块9：内部按新bar节流
+   if(ModOn(MID_4H))
+      changed = g_4h.Update(_Symbol, _Period) || changed;     // 模块12：4H 内部按新bar节流
    if(ModOn(MID_DL))
       changed = g_dl.Update(_Symbol, _Period) || changed;     // 模块11：日/周 OHLC 线
    if(changed)

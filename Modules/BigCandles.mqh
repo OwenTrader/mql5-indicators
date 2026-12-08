@@ -1,9 +1,9 @@
 ﻿//+------------------------------------------------------------------+
 //|                                                  BigCandles.mqh  |
-//|  模块6：K线着色模块（大实体/大影线/普通K线 6色分类 + ATR自适应）     |
+//|  模块6：K线着色模块（大实体/大影线/十分线间距/普通K线 8色分类）      |
 //|  由 candle.mq5 (BigBodyCandles) 提炼而来，接入主指标 MySystem       |
 //|                                                                  |
-//|  可选：HideNormalCandles=true（默认开）时不绘制普通K线，             |
+//|  可选：HideNormalCandles=true 时不绘制普通K线（默认 false=灰色绘制）。 |
 //|        只高亮特殊K线（大实体/大影线），普通K线交由图表原生绘制，      |
 //|        避免指标重复覆盖原生K线。                                    |
 //|                                                                  |
@@ -16,7 +16,15 @@
 #ifndef __BIGCANDLES_MQH__
 #define __BIGCANDLES_MQH__
 
-//--- K线分类（同时是颜色索引，对应主指标 plot0 的 6 个颜色槽）
+//--- 大实体判定模式（三选一）
+enum ENUM_CDL_BODY_MODE
+  {
+   CDL_BODY_GRID_TENTH = 0,   // 十分线间距点数（默认，绿涨红跌）
+   CDL_BODY_ATR        = 1,   // ATR 自适应阈值
+   CDL_BODY_POINTS     = 2    // 各周期固定点数表
+  };
+
+//--- K线分类（同时是颜色索引，对应主指标 plot0 的 8 个颜色槽）
 enum ENUM_CANDLE_TYPE
   {
    CANDLE_BULL_BODY   = 0,   // 大实体阳线
@@ -24,7 +32,9 @@ enum ENUM_CANDLE_TYPE
    CANDLE_BULL_SHADOW = 2,   // 大下影线（偏多）
    CANDLE_BEAR_SHADOW = 3,   // 大上影线（偏空）
    CANDLE_NORMAL_BULL = 4,   // 普通阳线
-   CANDLE_NORMAL_BEAR = 5    // 普通阴线
+   CANDLE_NORMAL_BEAR = 5,   // 普通阴线
+   CANDLE_GRID_BULL   = 6,   // 实体超过十分线间距：阳线（绿涨）
+   CANDLE_GRID_BEAR   = 7    // 实体超过十分线间距：阴线（红跌）
   };
 
 //--- 模块配置体
@@ -38,9 +48,10 @@ struct CandleSettings
    color    ShadowBearColor;      // 大上影线（偏空）
    color    NormalBullColor;      // 普通阳线
    color    NormalBearColor;      // 普通阴线
-   bool     UseATRForBody;        // 使用ATR自适应实体阈值
-   double   BodyATRMultiplier;    // ATR倍数
-   int      ATRPeriod;            // ATR周期
+   ENUM_CDL_BODY_MODE BodyMode;   // 大实体判定模式（三选一）
+   double   BodyATRMultiplier;    // ATR倍数（仅 ATR 模式）
+   int      ATRPeriod;            // ATR周期（仅 ATR 模式）
+   int      GridTenthIntervalPts; // 十分线间距点数（由主指标从网格模块传入，0=该模式跳过）
    int      M1MinBody;            // M1最小实体点数
    int      M5MinBody;            // M5最小实体点数
    int      M15MinBody;           // M15最小实体点数
@@ -125,7 +136,7 @@ public:
       m_minShadowPts = GetDynamicPoints(0, 0, 0, m_cfg.M30MinShadow, m_cfg.H1MinShadow,
                                         m_cfg.H4MinShadow, m_cfg.D1MinShadow, tf);
 
-      if(m_cfg.UseATRForBody)
+      if(m_cfg.BodyMode == CDL_BODY_ATR)
         {
          m_atr = iATR(symbol, tf, m_cfg.ATRPeriod);
          if(m_atr == INVALID_HANDLE)
@@ -137,7 +148,7 @@ public:
          Print("=== MySystem/BigCandles 模块初始化 ===");
          Print("当前品种: ", symbol, " | 时间框架: ", EnumToString(tf));
          Print("实体阈值: ", m_minBodyPts, " 点 | 影线阈值: ", m_minShadowPts, " 点");
-         Print("ATR自适应: ", m_cfg.UseATRForBody ? "开启" : "关闭");
+         Print("实体判定模式: ", EnumToString(m_cfg.BodyMode));
         }
 
       return(true);
@@ -158,7 +169,7 @@ public:
    //      拷 800KB；且非指标缓冲区做部分拷贝会压数组，故改经中转数组 + 偏移回填。
    bool               Prepare(const int rates_total,const int prev_calculated)
      {
-      if(!m_cfg.Enabled || !m_cfg.UseATRForBody || m_atr == INVALID_HANDLE)
+      if(!m_cfg.Enabled || m_cfg.BodyMode != CDL_BODY_ATR || m_atr == INVALID_HANDLE)
          return(true);
 
       int prev = prev_calculated;
@@ -202,19 +213,28 @@ public:
       bool   is_bull       = (close[i] > open[i]);
 
       //--- 默认普通K线
-      int result = is_bull ? CANDLE_NORMAL_BULL : CANDLE_NORMAL_BEAR;
+      int  result      = is_bull ? CANDLE_NORMAL_BULL : CANDLE_NORMAL_BEAR;
+      bool is_big_body = false;
 
-      //--- 1. 大实体判断
-      bool   is_big_body = false;
-      double dynamic_body_thresh_pts = (double)m_minBodyPts;
-
-      if(m_cfg.UseATRForBody && i < ArraySize(m_atrBuf) && m_atrBuf[i] > 0)
-         dynamic_body_thresh_pts = (m_atrBuf[i] * m_cfg.BodyATRMultiplier) / m_point;
-
-      if(body_size_pts >= dynamic_body_thresh_pts)
+      //--- 1. 大实体判断：三选一模式
+      if(m_cfg.BodyMode == CDL_BODY_GRID_TENTH)
         {
-         is_big_body = true;
-         result = is_bull ? CANDLE_BULL_BODY : CANDLE_BEAR_BODY;
+         // 十分线间距：实体 > 网格间隔/10 -> 绿涨红跌（独立颜色槽）
+         if(m_cfg.GridTenthIntervalPts > 0 &&
+            body_size_pts > (double)m_cfg.GridTenthIntervalPts)
+            return(is_bull ? CANDLE_GRID_BULL : CANDLE_GRID_BEAR);
+        }
+      else
+        {
+         double thresh_pts = (double)m_minBodyPts;   // 固定点数表（回退/默认）
+         if(m_cfg.BodyMode == CDL_BODY_ATR && i < ArraySize(m_atrBuf) && m_atrBuf[i] > 0)
+            thresh_pts = (m_atrBuf[i] * m_cfg.BodyATRMultiplier) / m_point;
+
+         if(body_size_pts >= thresh_pts)
+           {
+            is_big_body = true;
+            result = is_bull ? CANDLE_BULL_BODY : CANDLE_BEAR_BODY;
+           }
         }
 
       //--- 2. 大影线判断（未判定为大实体时）
